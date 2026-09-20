@@ -814,29 +814,43 @@ def flash_attention_backward_dkv_kernel(
             order=(0,),
         )
 
-        for i in range(q_tile_start, Tq):
-            Qi = tl.load(Q_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
-            dOi = tl.load(dO_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
-            Di = tl.load(D_block_ptr, boundary_check=(0,), padding_option="zero") # (Q_TILE_SIZE,)
-            Li = tl.load(L_block_ptr, boundary_check=(0,), padding_option="zero") # (Q_TILE_SIZE,)
-
-            Sij = tl.dot(Qi, Kj.T, input_precision="ieee") * scale # (Q_TILE_SIZE, K_TILE_SIZE)
-            Sij = tl.where(k_offsets[None, :] < N_KEYS, Sij, -float('inf'))
+        # Overlapping query tiles first, then fully visible query tiles.
+        # Pointers advance continuously across both stages for this query head.
+        for stage in tl.static_range(2 if is_causal else 1):
             if is_causal:
-                if i * Q_TILE_SIZE < (key_tile_index + 1) * K_TILE_SIZE:
+                split = tl.minimum(
+                    tl.cdiv((key_tile_index + 1) * K_TILE_SIZE, Q_TILE_SIZE), Tq,
+                )
+                lo = q_tile_start if stage == 0 else split
+                hi = split if stage == 0 else Tq
+            else:
+                lo = 0
+                hi = Tq
+            for i in range(lo, hi):
+                Qi = tl.load(Q_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
+                dOi = tl.load(dO_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
+                Di = tl.load(D_block_ptr, boundary_check=(0,), padding_option="zero") # (Q_TILE_SIZE,)
+                Li = tl.load(L_block_ptr, boundary_check=(0,), padding_option="zero") # (Q_TILE_SIZE,)
+
+                Sij = tl.dot(Qi, Kj.T, input_precision="ieee") * scale # (Q_TILE_SIZE, K_TILE_SIZE)
+                Sij = tl.where(k_offsets[None, :] < N_KEYS, Sij, -float('inf'))
+                if is_causal and stage == 0:
                     q_offsets = i * Q_TILE_SIZE + tl.arange(0, Q_TILE_SIZE)
                     mask = q_offsets[:, None] >= k_offsets[None, :]
                     Sij = tl.where(mask, Sij, -float('inf'))
-            Pij = tl.exp(Sij - Li[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
-            dVj = dVj + tl.dot(Pij.T.to(dOi.dtype), dOi, input_precision="ieee") # (K_TILE_SIZE, d)
-            dPij = tl.dot(dOi, Vj.T, input_precision="ieee") # (Q_TILE_SIZE, K_TILE_SIZE)
-            dSij = Pij * (dPij - Di[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
-            dKj = dKj + tl.dot(dSij.T.to(Qi.dtype), Qi, input_precision="ieee") * scale # (K_TILE_SIZE, d)
+                Pij = tl.exp(Sij - Li[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
+                dVj = dVj + tl.dot(Pij.T.to(dOi.dtype), dOi, input_precision="ieee") # (K_TILE_SIZE, d)
+                dPij = tl.dot(dOi, Vj.T, input_precision="ieee") # (Q_TILE_SIZE, K_TILE_SIZE)
+                dSij = Pij * (dPij - Di[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
+                dKj = dKj + tl.dot(dSij.T.to(Qi.dtype), Qi, input_precision="ieee") # (K_TILE_SIZE, d)
 
-            Q_block_ptr = tl.advance(Q_block_ptr, (Q_TILE_SIZE, 0))
-            dO_block_ptr = tl.advance(dO_block_ptr, (Q_TILE_SIZE, 0))
-            D_block_ptr = tl.advance(D_block_ptr, (Q_TILE_SIZE,))
-            L_block_ptr = tl.advance(L_block_ptr, (Q_TILE_SIZE,))
+                Q_block_ptr = tl.advance(Q_block_ptr, (Q_TILE_SIZE, 0))
+                dO_block_ptr = tl.advance(dO_block_ptr, (Q_TILE_SIZE, 0))
+                D_block_ptr = tl.advance(D_block_ptr, (Q_TILE_SIZE,))
+                L_block_ptr = tl.advance(L_block_ptr, (Q_TILE_SIZE,))
+
+    # Apply the gradient scale once, after all query tiles and shared heads.
+    dKj *= scale
 
     tl.store(dK_block_ptr, dKj.to(dK_block_ptr.type.element_ty), boundary_check=(0, 1))
     tl.store(dV_block_ptr, dVj.to(dV_block_ptr.type.element_ty), boundary_check=(0, 1))
@@ -945,37 +959,52 @@ def flash_attention_backward_dq_kernel(
             Tk,
             tl.cdiv((query_tile_index + 1) * Q_TILE_SIZE, K_TILE_SIZE),
         )
-    for j in range(Tk):
-        Kj = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option="zero") # (K_TILE_SIZE, d)
-        Vj = tl.load(V_block_ptr, boundary_check=(0, 1), padding_option="zero") # (K_TILE_SIZE, d)
-
-        Sij = tl.dot(Qi, Kj.T, input_precision="ieee") * scale # (Q_TILE_SIZE, K_TILE_SIZE)
-        k_offsets = j * K_TILE_SIZE + tl.arange(0, K_TILE_SIZE)
-        Sij = tl.where(k_offsets[None, :] < N_KEYS, Sij, -float('inf'))
+    # Fully visible key tiles first, then tiles overlapping the causal diagonal.
+    for stage in tl.static_range(2 if is_causal else 1):
         if is_causal:
-            if (j + 1) * K_TILE_SIZE > query_tile_index * Q_TILE_SIZE:
+            split = tl.minimum(query_tile_index * Q_TILE_SIZE // K_TILE_SIZE, Tk)
+            lo = 0 if stage == 0 else split
+            hi = split if stage == 0 else Tk
+        else:
+            lo = 0
+            hi = Tk
+        for j in range(lo, hi):
+            Kj = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option="zero") # (K_TILE_SIZE, d)
+            Vj = tl.load(V_block_ptr, boundary_check=(0, 1), padding_option="zero") # (K_TILE_SIZE, d)
+
+            Sij = tl.dot(Qi, Kj.T, input_precision="ieee") * scale # (Q_TILE_SIZE, K_TILE_SIZE)
+            k_offsets = j * K_TILE_SIZE + tl.arange(0, K_TILE_SIZE)
+            Sij = tl.where(k_offsets[None, :] < N_KEYS, Sij, -float('inf'))
+            if is_causal and stage == 1:
                 q_offsets = query_tile_index * Q_TILE_SIZE + tl.arange(0, Q_TILE_SIZE)
                 mask = q_offsets[:, None] >= k_offsets[None, :]
                 Sij = tl.where(mask, Sij, -float('inf'))
-        Pij = tl.exp(Sij - Li[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
-        dPij = tl.dot(dOi, Vj.T, input_precision="ieee") # (Q_TILE_SIZE, K_TILE_SIZE)
-        dSij = Pij * (dPij - Di[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
-        dQi = dQi + tl.dot(dSij.to(Kj.dtype), Kj, input_precision="ieee") * scale # (Q_TILE_SIZE, d)
+            Pij = tl.exp(Sij - Li[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
+            dPij = tl.dot(dOi, Vj.T, input_precision="ieee") # (Q_TILE_SIZE, K_TILE_SIZE)
+            dSij = Pij * (dPij - Di[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
+            dQi = dQi + tl.dot(dSij.to(Kj.dtype), Kj, input_precision="ieee") # (Q_TILE_SIZE, d)
 
-        K_block_ptr = tl.advance(K_block_ptr, (K_TILE_SIZE, 0))
-        V_block_ptr = tl.advance(V_block_ptr, (K_TILE_SIZE, 0))
+            K_block_ptr = tl.advance(K_block_ptr, (K_TILE_SIZE, 0))
+            V_block_ptr = tl.advance(V_block_ptr, (K_TILE_SIZE, 0))
+
+    dQi *= scale
 
     tl.store(dQ_block_ptr, dQi.to(dQ_block_ptr.type.element_ty), boundary_check=(0, 1))
 
 # Tune the two backward passes independently; their reduction axes differ.
+# Causal stages above partition the diagonal; num_stages below controls pipelining.
 _FLASH_ATTENTION_BACKWARD_CONFIGS = [
     triton.Config(
         {"Q_TILE_SIZE": q_tile, "K_TILE_SIZE": k_tile},
         num_warps=num_warps,
-        num_stages=2,
+        num_stages=num_stages,
     )
-    for q_tile, k_tile in ((32, 32), (32, 64), (64, 32), (64, 64))
+    for q_tile, k_tile in (
+        (32, 32), (32, 64), (64, 32), (64, 64),
+        (32, 128), (128, 32), (64, 128), (128, 64), (128, 128),
+    )
     for num_warps in (4, 8)
+    for num_stages in (2, 3, 4)
 ]
 # Include batch/layout information as well as shape and head sharing in the key.
 # Triton also includes tensor dtypes in its tuning cache key.

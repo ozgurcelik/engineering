@@ -315,3 +315,22 @@ While computing the $dQ$, the query index is fixed and we sweep over the key ind
 
 For $dKV$, we have a fixed key-value index and we sweep over the query index, so in this case we need to pass the query indexes that are too small.
 We also set the offsets of the blocks accordingly.
+
+current results
+
+attention_backward_mha_causal:
+   sequence_length  Triton Flash backward  PyTorch SDPA backward
+0            128.0               0.498182               0.030754
+1            256.0               0.537601               0.036850
+2            512.0               0.499748               0.054946
+3           1024.0               0.523507               0.106402
+4           2048.0               0.518665               0.298525
+5           4096.0               1.147672               0.860826
+6           8192.0               4.230964               3.019087
+
+todos
+
+Add a fused, square-MHA backward kernel computing dQ, dK, and dV in one launch.
+Fold preprocessing of D = sum(O * dO) into that kernel.
+Use the more efficient transposed dK/dV layout and exp2 probability reconstruction.
+Retain the current generic kernels for rectangular attention and GQA/MQA.

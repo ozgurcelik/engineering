@@ -67,6 +67,9 @@ class BackwardKernelCorrectness(unittest.TestCase):
         # B, Hq, Hk, Nq, Nk, d, query tile, key tile, strided
         configs = [
             (1, 1, 1, 32, 32, 32, 32, 32, False),
+            # Multiple full tiles in both stages, plus partially filled tails.
+            (1, 2, 1, 257, 289, 32, 128, 32, False),
+            (1, 2, 1, 289, 257, 32, 32, 128, False),
             # Unequal tiles crossing the diagonal, plus partially filled tails.
             (1, 2, 1, 65, 97, 32, 64, 32, False),
             (1, 2, 1, 97, 65, 32, 32, 64, False),
@@ -129,6 +132,9 @@ class BackwardKernelCorrectness(unittest.TestCase):
         # B, Hq, Hk, Nq, Nk, d, query tile, key tile, strided
         configs = [
             (1, 1, 1, 32, 32, 32, 32, 32, False),
+            # Multiple full tiles in both stages, plus partially filled tails.
+            (1, 2, 1, 257, 289, 32, 128, 32, False),
+            (1, 2, 1, 289, 257, 32, 32, 128, False),
             # Unequal tiles crossing the diagonal, plus partially filled tails.
             (1, 2, 1, 65, 97, 32, 64, 32, False),
             (1, 2, 1, 97, 65, 32, 32, 64, False),
