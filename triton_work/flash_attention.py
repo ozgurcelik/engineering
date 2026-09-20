@@ -645,3 +645,185 @@ def flash_attention_forward_gqa(Q: Float[Tensor, " ... L d_h"],
     return O, L
 
 # %%
+@triton.jit
+def preprocess_kernel(
+    O_ptr, dO_ptr, #[B, Hq, Lq, d]
+    D_ptr, #[B, Hq, Lq]
+    stride_ob: tl.constexpr, stride_oh: tl.constexpr, stride_oq: tl.constexpr, stride_od: tl.constexpr,
+    stride_dOb: tl.constexpr, stride_dOh: tl.constexpr, stride_dOq: tl.constexpr, stride_dOd: tl.constexpr,
+    stride_db: tl.constexpr, stride_dh: tl.constexpr, stride_dq: tl.constexpr,
+    N_QUERIES: tl.constexpr,
+    d: tl.constexpr,
+    Q_TILE_SIZE: tl.constexpr,
+    Hq: tl.constexpr,
+):
+    query_tile_index = tl.program_id(0)
+    head_q_index = tl.program_id(1) % Hq
+    batch_index = tl.program_id(1) // Hq
+
+    O_block_ptr = tl.make_block_ptr(
+        O_ptr + batch_index * stride_ob + head_q_index * stride_oh,
+        shape=(N_QUERIES, d),
+        strides=(stride_oq, stride_od),
+        offsets=(query_tile_index * Q_TILE_SIZE, 0),
+        block_shape=(Q_TILE_SIZE, d),
+        order=(1, 0),
+    )
+
+    dO_block_ptr = tl.make_block_ptr(
+        dO_ptr + batch_index * stride_dOb + head_q_index * stride_dOh,
+        shape=(N_QUERIES, d),
+        strides=(stride_dOq, stride_dOd),
+        offsets=(query_tile_index * Q_TILE_SIZE, 0),
+        block_shape=(Q_TILE_SIZE, d),
+        order=(1, 0),
+    )
+    
+    D_block_ptr = tl.make_block_ptr(
+        D_ptr + batch_index * stride_db + head_q_index * stride_dq,
+        shape=(N_QUERIES,),
+        strides=(stride_dq,),
+        offsets=(query_tile_index * Q_TILE_SIZE,),
+        block_shape=(Q_TILE_SIZE,),
+        order=(0,),
+    )
+    
+    Oi = tl.load(O_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
+    dOi = tl.load(dO_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
+    D = tl.sum(Oi * dOi, axis=-1) # (Q_TILE_SIZE,)
+    tl.store(D_block_ptr, D, boundary_check=(0,))
+
+@triton.jit
+def flash_attention_backward_dkv_kernel(
+    Q_ptr, K_ptr, V_ptr, #[B, Hq, Lq, d], [B, Hk, Lk, d], [B, Hk, Lk, d]
+    dO_ptr, D_ptr, L_ptr, #[B, Hq, Lq, d], [B, Hq, Lq], [B, Hq, Lq]
+    dK_ptr, dV_ptr, #[B, Hk, Lk, d], [B, Hk, Lk, d]
+    stride_qb: tl.constexpr, stride_qh: tl.constexpr, stride_qq: tl.constexpr, stride_qd: tl.constexpr,
+    stride_kb: tl.constexpr, stride_kh: tl.constexpr, stride_kk: tl.constexpr, stride_kd: tl.constexpr,
+    stride_vb: tl.constexpr, stride_vh: tl.constexpr, stride_vk: tl.constexpr, stride_vd: tl.constexpr,
+    stride_dOb: tl.constexpr, stride_dOh: tl.constexpr, stride_dOq: tl.constexpr, stride_dOd: tl.constexpr,
+    stride_db: tl.constexpr, stride_dh: tl.constexpr, stride_dq: tl.constexpr,
+    stride_lb: tl.constexpr, stride_lh: tl.constexpr, stride_lq: tl.constexpr,
+    stride_dKb: tl.constexpr, stride_dKq: tl.constexpr, stride_dKd: tl.constexpr,
+    stride_dVb: tl.constexpr, stride_dVq: tl.constexpr, stride_dVd: tl.constexpr,
+    N_QUERIES: tl.constexpr, N_KEYS: tl.constexpr,
+    scale: tl.constexpr,
+    d: tl.constexpr,
+    Q_TILE_SIZE: tl.constexpr,
+    K_TILE_SIZE: tl.constexpr,
+    is_causal: tl.constexpr,
+    Hq: tl.constexpr,
+    Hk: tl.constexpr,
+):
+    key_tile_index = tl.program_id(0)
+    head_q_index = tl.program_id(1) % Hq
+    batch_index = tl.program_id(1) // Hq
+
+    head_kv_index = head_q_index // (Hq // Hk)
+
+    Q_block_ptr = tl.make_block_ptr(
+        Q_ptr + batch_index * stride_qb + head_q_index * stride_qh,
+        shape=(N_QUERIES, d),
+        strides=(stride_qq, stride_qd),
+        offsets=(0, 0),
+        block_shape=(Q_TILE_SIZE, d),
+        order=(1, 0),
+    )
+
+    dO_block_ptr = tl.make_block_ptr(
+        dO_ptr + batch_index * stride_dOb + head_q_index * stride_dOh,
+        shape=(N_QUERIES, d),
+        strides=(stride_dOq, stride_dOd),
+        offsets=(0, 0),
+        block_shape=(Q_TILE_SIZE, d),
+        order=(1, 0),
+    )
+
+    K_block_ptr = tl.make_block_ptr(
+        K_ptr + batch_index * stride_kb + head_kv_index * stride_kh,
+        shape=(N_KEYS, d),
+        strides=(stride_kk, stride_kd),
+        offsets=(key_tile_index * K_TILE_SIZE, 0),
+        block_shape=(K_TILE_SIZE, d),
+        order=(1, 0),
+    )
+
+    V_block_ptr = tl.make_block_ptr(
+        V_ptr + batch_index * stride_vb + head_kv_index * stride_vh,
+        shape=(N_KEYS, d),
+        strides=(stride_vk, stride_vd),
+        offsets=(key_tile_index * K_TILE_SIZE, 0),
+        block_shape=(K_TILE_SIZE, d),
+        order=(1, 0),
+    )
+
+    D_block_ptr = tl.make_block_ptr(
+        D_ptr + batch_index * stride_db + head_q_index * stride_dh,
+        shape=(N_QUERIES,),
+        strides=(stride_dq,),
+        offsets=(0,),
+        block_shape=(Q_TILE_SIZE,),
+        order=(0,),
+    )
+    
+    L_block_ptr = tl.make_block_ptr(
+        L_ptr + batch_index * stride_lb + head_q_index * stride_lh,
+        shape=(N_QUERIES,),
+        strides=(stride_lq,),
+        offsets=(0,),
+        block_shape=(Q_TILE_SIZE,),
+        order=(0,),
+    )
+
+    dK_block_ptr = tl.make_block_ptr(
+        dK_ptr + batch_index * stride_dKb + head_kv_index * stride_dKq,
+        shape=(N_KEYS, d),
+        strides=(stride_dKq, stride_dKd),
+        offsets=(key_tile_index * K_TILE_SIZE, 0),
+        block_shape=(K_TILE_SIZE, d),
+        order=(1, 0),
+    )
+    
+    dV_block_ptr = tl.make_block_ptr(
+        dV_ptr + batch_index * stride_dVb + head_kv_index * stride_dVq,
+        shape=(N_KEYS, d),
+        strides=(stride_dVq, stride_dVd),
+        offsets=(key_tile_index * K_TILE_SIZE, 0),
+        block_shape=(K_TILE_SIZE, d),
+        order=(1, 0),
+    )
+    
+    Kj = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option="zero") # (K_TILE_SIZE, d)
+    Vj = tl.load(V_block_ptr, boundary_check=(0, 1), padding_option="zero") # (K_TILE_SIZE, d)
+    
+    k_offsets = key_tile_index * K_TILE_SIZE + tl.arange(0, K_TILE_SIZE) # (K_TILE_SIZE,)
+
+    dKj = tl.zeros((K_TILE_SIZE, d), dtype=tl.float32)
+    dVj = tl.zeros((K_TILE_SIZE, d), dtype=tl.float32)
+
+    Tq = tl.cdiv(N_QUERIES, Q_TILE_SIZE)
+    for i in range(Tq):
+        Qi = tl.load(Q_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
+        dOi = tl.load(dO_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
+        Di = tl.load(D_block_ptr, boundary_check=(0,), padding_option="zero") # (Q_TILE_SIZE,)
+        Li = tl.load(L_block_ptr, boundary_check=(0,), padding_option="zero") # (Q_TILE_SIZE,)
+        
+        Sij = tl.dot(Qi, Kj.T) * scale # (Q_TILE_SIZE, K_TILE_SIZE)
+        Sij = tl.where(k_offsets[None, :] < N_KEYS, Sij, -float('inf'))
+        if is_causal:
+            q_offsets = i * Q_TILE_SIZE + tl.arange(0, Q_TILE_SIZE)
+            mask = q_offsets[:, None] >= k_offsets[None, :]
+            Sij = tl.where(mask, Sij, -float('inf'))
+        Pij = tl.exp(Sij - Li[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
+        dVj = dVj + tl.dot(Pij.T, dOi) # (K_TILE_SIZE, d)
+        dPij = tl.dot(dOi, Vj.T) # (Q_TILE_SIZE, K_TILE_SIZE)
+        dSij = Pij * (dPij - Di[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
+        dKj = dKj + tl.dot(tl.trans(dSij).to(Kj.dtype), Qi) * scale # (K_TILE_SIZE, d)
+
+        Q_block_ptr = tl.advance(Q_block_ptr, (Q_TILE_SIZE, 0))
+        dO_block_ptr = tl.advance(dO_block_ptr, (Q_TILE_SIZE, 0))
+        D_block_ptr = tl.advance(D_block_ptr, (Q_TILE_SIZE,))
+        L_block_ptr = tl.advance(L_block_ptr, (Q_TILE_SIZE,))
+
+    tl.store(dK_block_ptr, dKj, boundary_check=(0, 1))
+    tl.store(dV_block_ptr, dVj, boundary_check=(0, 1))
