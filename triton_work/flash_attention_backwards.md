@@ -301,3 +301,17 @@ for i in parallel_query_tiles:
 Here `scale` is $1/\sqrt d$, and `L_tile(i)` refers to the saved log-sum-exp values. A Triton implementation should accumulate $D$ and the gradient sums in FP32, with appropriate operand casts for the matrix multiplications, as in the forward kernel.
 
 This schedule reconstructs $P_i^j$ and $dS_i^j$ twice, once in each pass. The extra arithmetic avoids atomic gradient updates between programs. It is one way to schedule FlashAttention-2 backward; the mathematical gradients do not depend on this choice of schedule.
+
+# Quick Notes
+
+For GQA, a key-value head is used for multiple query heads.
+Because of that, in the flash_attention_backward_dkv_kernel, we run the grid over the key-value heads, and then sum up the contributions from all the query heads.
+
+Just like we did in the forward pass, we can use the causality mask to avoid computing parts that do not contribute to the output.
+Note that we get no contribution from tiles where the $P_{ij}$ is 0 which also makes $dS_{ij}$ 0.
+This happens for key index > query index.
+
+While computing the $dQ$, the query index is fixed and we sweep over the key index, so we can use the same upper bound logic we have used in the forward pass.
+
+For $dKV$, we have a fixed key-value index and we sweep over the query index, so in this case we need to pass the query indexes that are too small.
+We also set the offsets of the blocks accordingly.

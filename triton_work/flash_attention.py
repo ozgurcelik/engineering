@@ -714,6 +714,7 @@ def flash_attention_backward_dkv_kernel(
     is_causal: tl.constexpr,
     Hq: tl.constexpr,
     Hk: tl.constexpr,
+    BATCH_SIZE: tl.constexpr = 1,
 ):
     key_tile_index = tl.program_id(0)
     # One program owns a key tile for one KV head; no shared output writes.
@@ -766,16 +767,22 @@ def flash_attention_backward_dkv_kernel(
     dKj = tl.zeros((K_TILE_SIZE, d), dtype=tl.float32)
     dVj = tl.zeros((K_TILE_SIZE, d), dtype=tl.float32)
 
-    # Use full FP32 products for FP32 inputs; FP16/BF16 still use tensor cores.
     Tq = tl.cdiv(N_QUERIES, Q_TILE_SIZE)
+    q_tile_start = 0
+    if is_causal:
+        # Keep the query tile containing the first key, even when it overlaps.
+        q_tile_start = tl.minimum(
+            Tq,
+            (key_tile_index * K_TILE_SIZE) // Q_TILE_SIZE,
+        )
     for group_offset in range(GROUP_SIZE):
         head_q_index = head_kv_index * GROUP_SIZE + group_offset
-        # Reset every query-side pointer to row zero for each query head.
+        # Reset every query-side pointer to the first reachable tile for each head.
         Q_block_ptr = tl.make_block_ptr(
             Q_ptr + batch_index * stride_qb + head_q_index * stride_qh,
             shape=(N_QUERIES, d),
             strides=(stride_qq, stride_qd),
-            offsets=(0, 0),
+            offsets=(q_tile_start * Q_TILE_SIZE, 0),
             block_shape=(Q_TILE_SIZE, d),
             order=(1, 0),
         )
@@ -784,7 +791,7 @@ def flash_attention_backward_dkv_kernel(
             dO_ptr + batch_index * stride_dOb + head_q_index * stride_dOh,
             shape=(N_QUERIES, d),
             strides=(stride_dOq, stride_dOd),
-            offsets=(0, 0),
+            offsets=(q_tile_start * Q_TILE_SIZE, 0),
             block_shape=(Q_TILE_SIZE, d),
             order=(1, 0),
         )
@@ -793,7 +800,7 @@ def flash_attention_backward_dkv_kernel(
             D_ptr + batch_index * stride_db + head_q_index * stride_dh,
             shape=(N_QUERIES,),
             strides=(stride_dq,),
-            offsets=(0,),
+            offsets=(q_tile_start * Q_TILE_SIZE,),
             block_shape=(Q_TILE_SIZE,),
             order=(0,),
         )
@@ -802,12 +809,12 @@ def flash_attention_backward_dkv_kernel(
             L_ptr + batch_index * stride_lb + head_q_index * stride_lh,
             shape=(N_QUERIES,),
             strides=(stride_lq,),
-            offsets=(0,),
+            offsets=(q_tile_start * Q_TILE_SIZE,),
             block_shape=(Q_TILE_SIZE,),
             order=(0,),
         )
 
-        for i in range(Tq):
+        for i in range(q_tile_start, Tq):
             Qi = tl.load(Q_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
             dOi = tl.load(dO_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
             Di = tl.load(D_block_ptr, boundary_check=(0,), padding_option="zero") # (Q_TILE_SIZE,)
@@ -816,9 +823,10 @@ def flash_attention_backward_dkv_kernel(
             Sij = tl.dot(Qi, Kj.T, input_precision="ieee") * scale # (Q_TILE_SIZE, K_TILE_SIZE)
             Sij = tl.where(k_offsets[None, :] < N_KEYS, Sij, -float('inf'))
             if is_causal:
-                q_offsets = i * Q_TILE_SIZE + tl.arange(0, Q_TILE_SIZE)
-                mask = q_offsets[:, None] >= k_offsets[None, :]
-                Sij = tl.where(mask, Sij, -float('inf'))
+                if i * Q_TILE_SIZE < (key_tile_index + 1) * K_TILE_SIZE:
+                    q_offsets = i * Q_TILE_SIZE + tl.arange(0, Q_TILE_SIZE)
+                    mask = q_offsets[:, None] >= k_offsets[None, :]
+                    Sij = tl.where(mask, Sij, -float('inf'))
             Pij = tl.exp(Sij - Li[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
             dVj = dVj + tl.dot(Pij.T.to(dOi.dtype), dOi, input_precision="ieee") # (K_TILE_SIZE, d)
             dPij = tl.dot(dOi, Vj.T, input_precision="ieee") # (Q_TILE_SIZE, K_TILE_SIZE)
@@ -853,6 +861,7 @@ def flash_attention_backward_dq_kernel(
     is_causal: tl.constexpr,
     Hq: tl.constexpr,
     Hk: tl.constexpr,
+    BATCH_SIZE: tl.constexpr = 1,
 ):
     query_tile_index = tl.program_id(0)
     head_q_index = tl.program_id(1) % Hq
@@ -931,6 +940,11 @@ def flash_attention_backward_dq_kernel(
     dQi = tl.zeros((Q_TILE_SIZE, d), dtype=tl.float32)
 
     Tk = tl.cdiv(N_KEYS, K_TILE_SIZE)
+    if is_causal:
+        Tk = tl.minimum(
+            Tk,
+            tl.cdiv((query_tile_index + 1) * Q_TILE_SIZE, K_TILE_SIZE),
+        )
     for j in range(Tk):
         Kj = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option="zero") # (K_TILE_SIZE, d)
         Vj = tl.load(V_block_ptr, boundary_check=(0, 1), padding_option="zero") # (K_TILE_SIZE, d)
@@ -939,9 +953,10 @@ def flash_attention_backward_dq_kernel(
         k_offsets = j * K_TILE_SIZE + tl.arange(0, K_TILE_SIZE)
         Sij = tl.where(k_offsets[None, :] < N_KEYS, Sij, -float('inf'))
         if is_causal:
-            q_offsets = query_tile_index * Q_TILE_SIZE + tl.arange(0, Q_TILE_SIZE)
-            mask = q_offsets[:, None] >= k_offsets[None, :]
-            Sij = tl.where(mask, Sij, -float('inf'))
+            if (j + 1) * K_TILE_SIZE > query_tile_index * Q_TILE_SIZE:
+                q_offsets = query_tile_index * Q_TILE_SIZE + tl.arange(0, Q_TILE_SIZE)
+                mask = q_offsets[:, None] >= k_offsets[None, :]
+                Sij = tl.where(mask, Sij, -float('inf'))
         Pij = tl.exp(Sij - Li[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
         dPij = tl.dot(dOi, Vj.T, input_precision="ieee") # (Q_TILE_SIZE, K_TILE_SIZE)
         dSij = Pij * (dPij - Di[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
@@ -951,6 +966,36 @@ def flash_attention_backward_dq_kernel(
         V_block_ptr = tl.advance(V_block_ptr, (K_TILE_SIZE, 0))
 
     tl.store(dQ_block_ptr, dQi.to(dQ_block_ptr.type.element_ty), boundary_check=(0, 1))
+
+# Tune the two backward passes independently; their reduction axes differ.
+_FLASH_ATTENTION_BACKWARD_CONFIGS = [
+    triton.Config(
+        {"Q_TILE_SIZE": q_tile, "K_TILE_SIZE": k_tile},
+        num_warps=num_warps,
+        num_stages=2,
+    )
+    for q_tile, k_tile in ((32, 32), (32, 64), (64, 32), (64, 64))
+    for num_warps in (4, 8)
+]
+# Include batch/layout information as well as shape and head sharing in the key.
+# Triton also includes tensor dtypes in its tuning cache key.
+_FLASH_ATTENTION_BACKWARD_KEY = [
+    "N_QUERIES", "N_KEYS", "d", "is_causal", "Hq", "Hk", "BATCH_SIZE",
+    "stride_qb", "stride_qh", "stride_qq", "stride_qd",
+    "stride_kb", "stride_kh", "stride_kk", "stride_kd",
+    "stride_vb", "stride_vh", "stride_vk", "stride_vd",
+]
+# Each launch overwrites its outputs, so tuning needs no reset_to_zero.
+flash_attention_backward_dkv_kernel_autotuned = triton.autotune(
+    configs=_FLASH_ATTENTION_BACKWARD_CONFIGS,
+    key=_FLASH_ATTENTION_BACKWARD_KEY,
+)(flash_attention_backward_dkv_kernel)
+
+flash_attention_backward_dq_kernel_autotuned = triton.autotune(
+    configs=_FLASH_ATTENTION_BACKWARD_CONFIGS,
+    key=_FLASH_ATTENTION_BACKWARD_KEY,
+)(flash_attention_backward_dq_kernel)
+
 
 class FlashAttentionFunc(torch.autograd.Function):
     """First-order autograd for MHA/GQA/MQA with [B, H, N, D] inputs.
@@ -986,7 +1031,7 @@ class FlashAttentionFunc(torch.autograd.Function):
         Q, K, V, O, L = ctx.saved_tensors
         B, Hq, Nq, d = Q.shape
         Hk, Nk = K.shape[1:3]
-        Bq, Bk = 32, 32
+        Bq = 32  # Preprocessing has its own fixed tile size.
         # Materialize expanded/strided upstream gradients for block-pointer loads.
         dO = dO.contiguous()
         Di = torch.empty((B, Hq, Nq), device=Q.device, dtype=torch.float32)
@@ -995,19 +1040,24 @@ class FlashAttentionFunc(torch.autograd.Function):
         )
         strides = (*Q.stride(), *K.stride(), *V.stride(), *dO.stride(),
                    *Di.stride(), *L.stride())
-        args = (Nq, Nk, d**-0.5, d, Bq, Bk, ctx.is_causal, Hq, Hk)
+        args = dict(N_QUERIES=Nq, N_KEYS=Nk, scale=d**-0.5, d=d,
+                    is_causal=ctx.is_causal, Hq=Hq, Hk=Hk, BATCH_SIZE=B)
         dQ = dK = dV = None
         if ctx.needs_input_grad[0]:
             dQ = torch.empty(Q.shape, device=Q.device, dtype=Q.dtype)
-            flash_attention_backward_dq_kernel[(triton.cdiv(Nq, Bq), B * Hq)](
-                Q, K, V, dO, Di, L, dQ, *strides, *dQ.stride(), *args,
+            flash_attention_backward_dq_kernel_autotuned[
+                lambda meta: (triton.cdiv(Nq, meta["Q_TILE_SIZE"]), B * Hq)
+            ](
+                Q, K, V, dO, Di, L, dQ, *strides, *dQ.stride(), **args,
             )
         if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
             dK = torch.empty(K.shape, device=K.device, dtype=K.dtype)
             dV = torch.empty(V.shape, device=V.device, dtype=V.dtype)
-            flash_attention_backward_dkv_kernel[(triton.cdiv(Nk, Bk), B * Hk)](
+            flash_attention_backward_dkv_kernel_autotuned[
+                lambda meta: (triton.cdiv(Nk, meta["K_TILE_SIZE"]), B * Hk)
+            ](
                 Q, K, V, dO, Di, L, dK, dV, *strides,
-                *dK.stride(), *dV.stride(), *args,
+                *dK.stride(), *dV.stride(), **args,
             )
         gradients = (dQ, dK if ctx.needs_input_grad[1] else None,
                      dV if ctx.needs_input_grad[2] else None, None)

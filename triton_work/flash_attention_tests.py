@@ -67,6 +67,9 @@ class BackwardKernelCorrectness(unittest.TestCase):
         # B, Hq, Hk, Nq, Nk, d, query tile, key tile, strided
         configs = [
             (1, 1, 1, 32, 32, 32, 32, 32, False),
+            # Unequal tiles crossing the diagonal, plus partially filled tails.
+            (1, 2, 1, 65, 97, 32, 64, 32, False),
+            (1, 2, 1, 97, 65, 32, 32, 64, False),
             (2, 3, 3, 33, 17, 64, 16, 32, False),
             (2, 2, 2, 17, 49, 32, 32, 16, True),
             (1, 4, 2, 33, 49, 32, 16, 32, False),
@@ -126,6 +129,9 @@ class BackwardKernelCorrectness(unittest.TestCase):
         # B, Hq, Hk, Nq, Nk, d, query tile, key tile, strided
         configs = [
             (1, 1, 1, 32, 32, 32, 32, 32, False),
+            # Unequal tiles crossing the diagonal, plus partially filled tails.
+            (1, 2, 1, 65, 97, 32, 64, 32, False),
+            (1, 2, 1, 97, 65, 32, 32, 64, False),
             (2, 3, 3, 33, 17, 64, 16, 32, False),
             (2, 2, 2, 17, 49, 32, 32, 16, True),
             (1, 4, 2, 33, 49, 32, 16, 32, False),
@@ -257,6 +263,13 @@ def benchmark_backward(sequence_length, provider, num_kv_heads, is_causal):
         torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
     output = {"flash": flash, "pytorch": pytorch}[provider]
     return triton.testing.do_bench(lambda: backward(output), warmup=25, rep=100)
+
+if __name__ == "__main__" and "--backward-only" in sys.argv:
+    unittest.main(argv=[sys.argv[0]], exit=True)
+
+if __name__ == "__main__" and "--benchmark-backward" in sys.argv:
+    benchmark_backward.run(print_data=True, return_df=True)
+    sys.exit(0)
 
 # %%
 torch.manual_seed(0)
