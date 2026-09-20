@@ -680,7 +680,7 @@ def preprocess_kernel(
     )
     
     D_block_ptr = tl.make_block_ptr(
-        D_ptr + batch_index * stride_db + head_q_index * stride_dq,
+        D_ptr + batch_index * stride_db + head_q_index * stride_dh,
         shape=(N_QUERIES,),
         strides=(stride_dq,),
         offsets=(query_tile_index * Q_TILE_SIZE,),
@@ -690,7 +690,7 @@ def preprocess_kernel(
     
     Oi = tl.load(O_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
     dOi = tl.load(dO_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
-    D = tl.sum(Oi * dOi, axis=-1) # (Q_TILE_SIZE,)
+    D = tl.sum(Oi.to(tl.float32) * dOi.to(tl.float32), axis=-1) # (Q_TILE_SIZE,)
     tl.store(D_block_ptr, D, boundary_check=(0,))
 
 @triton.jit
@@ -704,8 +704,8 @@ def flash_attention_backward_dkv_kernel(
     stride_dOb: tl.constexpr, stride_dOh: tl.constexpr, stride_dOq: tl.constexpr, stride_dOd: tl.constexpr,
     stride_db: tl.constexpr, stride_dh: tl.constexpr, stride_dq: tl.constexpr,
     stride_lb: tl.constexpr, stride_lh: tl.constexpr, stride_lq: tl.constexpr,
-    stride_dKb: tl.constexpr, stride_dKq: tl.constexpr, stride_dKd: tl.constexpr,
-    stride_dVb: tl.constexpr, stride_dVq: tl.constexpr, stride_dVd: tl.constexpr,
+    stride_dKb: tl.constexpr, stride_dKh: tl.constexpr, stride_dKq: tl.constexpr, stride_dKd: tl.constexpr,
+    stride_dVb: tl.constexpr, stride_dVh: tl.constexpr, stride_dVq: tl.constexpr, stride_dVd: tl.constexpr,
     N_QUERIES: tl.constexpr, N_KEYS: tl.constexpr,
     scale: tl.constexpr,
     d: tl.constexpr,
@@ -716,28 +716,11 @@ def flash_attention_backward_dkv_kernel(
     Hk: tl.constexpr,
 ):
     key_tile_index = tl.program_id(0)
-    head_q_index = tl.program_id(1) % Hq
-    batch_index = tl.program_id(1) // Hq
-
-    head_kv_index = head_q_index // (Hq // Hk)
-
-    Q_block_ptr = tl.make_block_ptr(
-        Q_ptr + batch_index * stride_qb + head_q_index * stride_qh,
-        shape=(N_QUERIES, d),
-        strides=(stride_qq, stride_qd),
-        offsets=(0, 0),
-        block_shape=(Q_TILE_SIZE, d),
-        order=(1, 0),
-    )
-
-    dO_block_ptr = tl.make_block_ptr(
-        dO_ptr + batch_index * stride_dOb + head_q_index * stride_dOh,
-        shape=(N_QUERIES, d),
-        strides=(stride_dOq, stride_dOd),
-        offsets=(0, 0),
-        block_shape=(Q_TILE_SIZE, d),
-        order=(1, 0),
-    )
+    # One program owns a key tile for one KV head; no shared output writes.
+    head_kv_index = tl.program_id(1) % Hk
+    batch_index = tl.program_id(1) // Hk
+    tl.static_assert(Hk > 0 and Hq % Hk == 0, "Hq must be divisible by Hk")
+    GROUP_SIZE: tl.constexpr = Hq // Hk
 
     K_block_ptr = tl.make_block_ptr(
         K_ptr + batch_index * stride_kb + head_kv_index * stride_kh,
@@ -757,26 +740,8 @@ def flash_attention_backward_dkv_kernel(
         order=(1, 0),
     )
 
-    D_block_ptr = tl.make_block_ptr(
-        D_ptr + batch_index * stride_db + head_q_index * stride_dh,
-        shape=(N_QUERIES,),
-        strides=(stride_dq,),
-        offsets=(0,),
-        block_shape=(Q_TILE_SIZE,),
-        order=(0,),
-    )
-    
-    L_block_ptr = tl.make_block_ptr(
-        L_ptr + batch_index * stride_lb + head_q_index * stride_lh,
-        shape=(N_QUERIES,),
-        strides=(stride_lq,),
-        offsets=(0,),
-        block_shape=(Q_TILE_SIZE,),
-        order=(0,),
-    )
-
     dK_block_ptr = tl.make_block_ptr(
-        dK_ptr + batch_index * stride_dKb + head_kv_index * stride_dKq,
+        dK_ptr + batch_index * stride_dKb + head_kv_index * stride_dKh,
         shape=(N_KEYS, d),
         strides=(stride_dKq, stride_dKd),
         offsets=(key_tile_index * K_TILE_SIZE, 0),
@@ -785,7 +750,7 @@ def flash_attention_backward_dkv_kernel(
     )
     
     dV_block_ptr = tl.make_block_ptr(
-        dV_ptr + batch_index * stride_dVb + head_kv_index * stride_dVq,
+        dV_ptr + batch_index * stride_dVb + head_kv_index * stride_dVh,
         shape=(N_KEYS, d),
         strides=(stride_dVq, stride_dVd),
         offsets=(key_tile_index * K_TILE_SIZE, 0),
@@ -801,29 +766,250 @@ def flash_attention_backward_dkv_kernel(
     dKj = tl.zeros((K_TILE_SIZE, d), dtype=tl.float32)
     dVj = tl.zeros((K_TILE_SIZE, d), dtype=tl.float32)
 
+    # Use full FP32 products for FP32 inputs; FP16/BF16 still use tensor cores.
     Tq = tl.cdiv(N_QUERIES, Q_TILE_SIZE)
-    for i in range(Tq):
-        Qi = tl.load(Q_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
-        dOi = tl.load(dO_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
-        Di = tl.load(D_block_ptr, boundary_check=(0,), padding_option="zero") # (Q_TILE_SIZE,)
-        Li = tl.load(L_block_ptr, boundary_check=(0,), padding_option="zero") # (Q_TILE_SIZE,)
-        
-        Sij = tl.dot(Qi, Kj.T) * scale # (Q_TILE_SIZE, K_TILE_SIZE)
+    for group_offset in range(GROUP_SIZE):
+        head_q_index = head_kv_index * GROUP_SIZE + group_offset
+        # Reset every query-side pointer to row zero for each query head.
+        Q_block_ptr = tl.make_block_ptr(
+            Q_ptr + batch_index * stride_qb + head_q_index * stride_qh,
+            shape=(N_QUERIES, d),
+            strides=(stride_qq, stride_qd),
+            offsets=(0, 0),
+            block_shape=(Q_TILE_SIZE, d),
+            order=(1, 0),
+        )
+
+        dO_block_ptr = tl.make_block_ptr(
+            dO_ptr + batch_index * stride_dOb + head_q_index * stride_dOh,
+            shape=(N_QUERIES, d),
+            strides=(stride_dOq, stride_dOd),
+            offsets=(0, 0),
+            block_shape=(Q_TILE_SIZE, d),
+            order=(1, 0),
+        )
+
+        D_block_ptr = tl.make_block_ptr(
+            D_ptr + batch_index * stride_db + head_q_index * stride_dh,
+            shape=(N_QUERIES,),
+            strides=(stride_dq,),
+            offsets=(0,),
+            block_shape=(Q_TILE_SIZE,),
+            order=(0,),
+        )
+
+        L_block_ptr = tl.make_block_ptr(
+            L_ptr + batch_index * stride_lb + head_q_index * stride_lh,
+            shape=(N_QUERIES,),
+            strides=(stride_lq,),
+            offsets=(0,),
+            block_shape=(Q_TILE_SIZE,),
+            order=(0,),
+        )
+
+        for i in range(Tq):
+            Qi = tl.load(Q_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
+            dOi = tl.load(dO_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
+            Di = tl.load(D_block_ptr, boundary_check=(0,), padding_option="zero") # (Q_TILE_SIZE,)
+            Li = tl.load(L_block_ptr, boundary_check=(0,), padding_option="zero") # (Q_TILE_SIZE,)
+
+            Sij = tl.dot(Qi, Kj.T, input_precision="ieee") * scale # (Q_TILE_SIZE, K_TILE_SIZE)
+            Sij = tl.where(k_offsets[None, :] < N_KEYS, Sij, -float('inf'))
+            if is_causal:
+                q_offsets = i * Q_TILE_SIZE + tl.arange(0, Q_TILE_SIZE)
+                mask = q_offsets[:, None] >= k_offsets[None, :]
+                Sij = tl.where(mask, Sij, -float('inf'))
+            Pij = tl.exp(Sij - Li[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
+            dVj = dVj + tl.dot(Pij.T.to(dOi.dtype), dOi, input_precision="ieee") # (K_TILE_SIZE, d)
+            dPij = tl.dot(dOi, Vj.T, input_precision="ieee") # (Q_TILE_SIZE, K_TILE_SIZE)
+            dSij = Pij * (dPij - Di[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
+            dKj = dKj + tl.dot(dSij.T.to(Qi.dtype), Qi, input_precision="ieee") * scale # (K_TILE_SIZE, d)
+
+            Q_block_ptr = tl.advance(Q_block_ptr, (Q_TILE_SIZE, 0))
+            dO_block_ptr = tl.advance(dO_block_ptr, (Q_TILE_SIZE, 0))
+            D_block_ptr = tl.advance(D_block_ptr, (Q_TILE_SIZE,))
+            L_block_ptr = tl.advance(L_block_ptr, (Q_TILE_SIZE,))
+
+    tl.store(dK_block_ptr, dKj.to(dK_block_ptr.type.element_ty), boundary_check=(0, 1))
+    tl.store(dV_block_ptr, dVj.to(dV_block_ptr.type.element_ty), boundary_check=(0, 1))
+
+@triton.jit
+def flash_attention_backward_dq_kernel(
+    Q_ptr, K_ptr, V_ptr, #[B, Hq, Lq, d], [B, Hk, Lk, d], [B, Hk, Lk, d]
+    dO_ptr, D_ptr, L_ptr, #[B, Hq, Lq, d], [B, Hq, Lq], [B, Hq, Lq]
+    dQ_ptr, #[B, Hq, Lq, d]
+    stride_qb: tl.constexpr, stride_qh: tl.constexpr, stride_qq: tl.constexpr, stride_qd: tl.constexpr,
+    stride_kb: tl.constexpr, stride_kh: tl.constexpr, stride_kk: tl.constexpr, stride_kd: tl.constexpr,
+    stride_vb: tl.constexpr, stride_vh: tl.constexpr, stride_vk: tl.constexpr, stride_vd: tl.constexpr,
+    stride_dOb: tl.constexpr, stride_dOh: tl.constexpr, stride_dOq: tl.constexpr, stride_dOd: tl.constexpr,
+    stride_db: tl.constexpr, stride_dh: tl.constexpr, stride_dq: tl.constexpr,
+    stride_lb: tl.constexpr, stride_lh: tl.constexpr, stride_lq: tl.constexpr,
+    stride_dQb: tl.constexpr, stride_dQh: tl.constexpr, stride_dQq: tl.constexpr, stride_dQd: tl.constexpr,
+    N_QUERIES: tl.constexpr, N_KEYS: tl.constexpr,
+    scale: tl.constexpr,
+    d: tl.constexpr,
+    Q_TILE_SIZE: tl.constexpr,
+    K_TILE_SIZE: tl.constexpr,
+    is_causal: tl.constexpr,
+    Hq: tl.constexpr,
+    Hk: tl.constexpr,
+):
+    query_tile_index = tl.program_id(0)
+    head_q_index = tl.program_id(1) % Hq
+    batch_index = tl.program_id(1) // Hq
+
+    head_kv_index = head_q_index // (Hq // Hk)
+
+    Q_block_ptr = tl.make_block_ptr(
+        Q_ptr + batch_index * stride_qb + head_q_index * stride_qh,
+        shape=(N_QUERIES, d),
+        strides=(stride_qq, stride_qd),
+        offsets=(query_tile_index * Q_TILE_SIZE, 0),
+        block_shape=(Q_TILE_SIZE, d),
+        order=(1, 0),
+    )
+    
+    dO_block_ptr = tl.make_block_ptr(
+        dO_ptr + batch_index * stride_dOb + head_q_index * stride_dOh,
+        shape=(N_QUERIES, d),
+        strides=(stride_dOq, stride_dOd),
+        offsets=(query_tile_index * Q_TILE_SIZE, 0),
+        block_shape=(Q_TILE_SIZE, d),
+        order=(1, 0),
+    )
+    
+    K_block_ptr = tl.make_block_ptr(
+        K_ptr + batch_index * stride_kb + head_kv_index * stride_kh,
+        shape=(N_KEYS, d),
+        strides=(stride_kk, stride_kd),
+        offsets=(0, 0),
+        block_shape=(K_TILE_SIZE, d),
+        order=(1, 0),
+    )
+
+    V_block_ptr = tl.make_block_ptr(
+        V_ptr + batch_index * stride_vb + head_kv_index * stride_vh,
+        shape=(N_KEYS, d),
+        strides=(stride_vk, stride_vd),
+        offsets=(0, 0),
+        block_shape=(K_TILE_SIZE, d),
+        order=(1, 0),
+    )
+
+    D_block_ptr = tl.make_block_ptr(
+        D_ptr + batch_index * stride_db + head_q_index * stride_dh,
+        shape=(N_QUERIES,),
+        strides=(stride_dq,),
+        offsets=(query_tile_index * Q_TILE_SIZE,),
+        block_shape=(Q_TILE_SIZE,),
+        order=(0,),
+    )
+    
+    L_block_ptr = tl.make_block_ptr(
+        L_ptr + batch_index * stride_lb + head_q_index * stride_lh,
+        shape=(N_QUERIES,),
+        strides=(stride_lq,),
+        offsets=(query_tile_index * Q_TILE_SIZE,),
+        block_shape=(Q_TILE_SIZE,),
+        order=(0,),
+    )
+    
+    dQ_block_ptr = tl.make_block_ptr(
+        dQ_ptr + batch_index * stride_dQb + head_q_index * stride_dQh,
+        shape=(N_QUERIES, d),
+        strides=(stride_dQq, stride_dQd),
+        offsets=(query_tile_index * Q_TILE_SIZE, 0),
+        block_shape=(Q_TILE_SIZE, d),
+        order=(1, 0),
+    )
+    
+    Qi = tl.load(Q_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
+    dOi = tl.load(dO_block_ptr, boundary_check=(0, 1), padding_option="zero") # (Q_TILE_SIZE, d)
+    Di = tl.load(D_block_ptr, boundary_check=(0,), padding_option="zero") # (Q_TILE_SIZE,)
+    Li = tl.load(L_block_ptr, boundary_check=(0,), padding_option="zero") # (Q_TILE_SIZE,)
+
+    dQi = tl.zeros((Q_TILE_SIZE, d), dtype=tl.float32)
+
+    Tk = tl.cdiv(N_KEYS, K_TILE_SIZE)
+    for j in range(Tk):
+        Kj = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option="zero") # (K_TILE_SIZE, d)
+        Vj = tl.load(V_block_ptr, boundary_check=(0, 1), padding_option="zero") # (K_TILE_SIZE, d)
+
+        Sij = tl.dot(Qi, Kj.T, input_precision="ieee") * scale # (Q_TILE_SIZE, K_TILE_SIZE)
+        k_offsets = j * K_TILE_SIZE + tl.arange(0, K_TILE_SIZE)
         Sij = tl.where(k_offsets[None, :] < N_KEYS, Sij, -float('inf'))
         if is_causal:
-            q_offsets = i * Q_TILE_SIZE + tl.arange(0, Q_TILE_SIZE)
+            q_offsets = query_tile_index * Q_TILE_SIZE + tl.arange(0, Q_TILE_SIZE)
             mask = q_offsets[:, None] >= k_offsets[None, :]
             Sij = tl.where(mask, Sij, -float('inf'))
         Pij = tl.exp(Sij - Li[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
-        dVj = dVj + tl.dot(Pij.T, dOi) # (K_TILE_SIZE, d)
-        dPij = tl.dot(dOi, Vj.T) # (Q_TILE_SIZE, K_TILE_SIZE)
+        dPij = tl.dot(dOi, Vj.T, input_precision="ieee") # (Q_TILE_SIZE, K_TILE_SIZE)
         dSij = Pij * (dPij - Di[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
-        dKj = dKj + tl.dot(tl.trans(dSij).to(Kj.dtype), Qi) * scale # (K_TILE_SIZE, d)
+        dQi = dQi + tl.dot(dSij.to(Kj.dtype), Kj, input_precision="ieee") * scale # (Q_TILE_SIZE, d)
 
-        Q_block_ptr = tl.advance(Q_block_ptr, (Q_TILE_SIZE, 0))
-        dO_block_ptr = tl.advance(dO_block_ptr, (Q_TILE_SIZE, 0))
-        D_block_ptr = tl.advance(D_block_ptr, (Q_TILE_SIZE,))
-        L_block_ptr = tl.advance(L_block_ptr, (Q_TILE_SIZE,))
+        K_block_ptr = tl.advance(K_block_ptr, (K_TILE_SIZE, 0))
+        V_block_ptr = tl.advance(V_block_ptr, (K_TILE_SIZE, 0))
 
-    tl.store(dK_block_ptr, dKj, boundary_check=(0, 1))
-    tl.store(dV_block_ptr, dVj, boundary_check=(0, 1))
+    tl.store(dQ_block_ptr, dQi.to(dQ_block_ptr.type.element_ty), boundary_check=(0, 1))
+
+class FlashAttentionFunc(torch.autograd.Function):
+    """First-order autograd for MHA/GQA/MQA with [B, H, N, D] inputs.
+
+    Supports FP32/FP16/BF16 and power-of-two head dimensions >= 16.
+    Causal masking uses query_index >= key_index, including rectangular inputs.
+    """
+
+    @staticmethod
+    def forward(ctx, Q, K, V, is_causal=False):
+        if any(t.ndim != 4 for t in (Q, K, V)):
+            raise ValueError("Q, K, V must have shape [B, H, N, D]")
+        B, Hq, Nq, d = Q.shape
+        if (K.shape != V.shape or K.shape[0] != B or K.shape[-1] != d
+                or min(B, Hq, Nq, K.shape[1], K.shape[2]) <= 0
+                or Hq % K.shape[1] != 0):
+            raise ValueError("Q/K/V shapes must match in batch/head dimension; Hq must be divisible by Hk")
+        if d < 16 or d & (d - 1):
+            raise ValueError("Backward requires a power-of-two head dimension >= 16")
+        if (Q.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+                or any(t.device != Q.device or t.dtype != Q.dtype for t in (K, V))
+                or Q.device.type != "cuda"):
+            raise ValueError("Q/K/V must share a GPU device and FP32/FP16/BF16 dtype")
+        forward = flash_attention_forward if Hq == K.shape[1] else flash_attention_forward_gqa
+        O, L = forward(Q, K, V, is_causal=is_causal)
+        ctx.save_for_backward(Q, K, V, O, L)
+        ctx.is_causal = is_causal
+        return O
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, dO):
+        Q, K, V, O, L = ctx.saved_tensors
+        B, Hq, Nq, d = Q.shape
+        Hk, Nk = K.shape[1:3]
+        Bq, Bk = 32, 32
+        # Materialize expanded/strided upstream gradients for block-pointer loads.
+        dO = dO.contiguous()
+        Di = torch.empty((B, Hq, Nq), device=Q.device, dtype=torch.float32)
+        preprocess_kernel[(triton.cdiv(Nq, Bq), B * Hq)](
+            O, dO, Di, *O.stride(), *dO.stride(), *Di.stride(), Nq, d, Bq, Hq,
+        )
+        strides = (*Q.stride(), *K.stride(), *V.stride(), *dO.stride(),
+                   *Di.stride(), *L.stride())
+        args = (Nq, Nk, d**-0.5, d, Bq, Bk, ctx.is_causal, Hq, Hk)
+        dQ = dK = dV = None
+        if ctx.needs_input_grad[0]:
+            dQ = torch.empty(Q.shape, device=Q.device, dtype=Q.dtype)
+            flash_attention_backward_dq_kernel[(triton.cdiv(Nq, Bq), B * Hq)](
+                Q, K, V, dO, Di, L, dQ, *strides, *dQ.stride(), *args,
+            )
+        if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
+            dK = torch.empty(K.shape, device=K.device, dtype=K.dtype)
+            dV = torch.empty(V.shape, device=V.device, dtype=V.dtype)
+            flash_attention_backward_dkv_kernel[(triton.cdiv(Nk, Bk), B * Hk)](
+                Q, K, V, dO, Di, L, dK, dV, *strides,
+                *dK.stride(), *dV.stride(), *args,
+            )
+        gradients = (dQ, dK if ctx.needs_input_grad[1] else None,
+                     dV if ctx.needs_input_grad[2] else None, None)
+        # apply(Q, K, V) may omit the optional causal argument.
+        return gradients[:len(ctx.needs_input_grad)]
