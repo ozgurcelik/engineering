@@ -1001,10 +1001,10 @@ _FLASH_ATTENTION_BACKWARD_CONFIGS = [
     )
     for q_tile, k_tile in (
         (32, 32), (32, 64), (64, 32), (64, 64),
-        (32, 128), (128, 32), (64, 128), (128, 64), (128, 128),
+        (32, 128), (128, 32),
     )
     for num_warps in (4, 8)
-    for num_stages in (2, 3, 4)
+    for num_stages in (2, 3)
 ]
 # Include batch/layout information as well as shape and head sharing in the key.
 # Triton also includes tensor dtypes in its tuning cache key.

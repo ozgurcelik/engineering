@@ -10,6 +10,7 @@ import triton.testing
 
 from flash_attention import (
     FlashAttentionFunc,
+    flash_attention_fused_backward,
     preprocess_kernel,
     flash_attention_backward_dkv_kernel,
     flash_attention_backward_dq_kernel,
@@ -269,13 +270,6 @@ def benchmark_backward(sequence_length, provider, num_kv_heads, is_causal):
         torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
     output = {"flash": flash, "pytorch": pytorch}[provider]
     return triton.testing.do_bench(lambda: backward(output), warmup=25, rep=100)
-
-if __name__ == "__main__" and "--backward-only" in sys.argv:
-    unittest.main(argv=[sys.argv[0]], exit=True)
-
-if __name__ == "__main__" and "--benchmark-backward" in sys.argv:
-    benchmark_backward.run(print_data=True, return_df=True)
-    sys.exit(0)
 
 # %%
 torch.manual_seed(0)
