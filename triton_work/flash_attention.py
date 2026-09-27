@@ -714,7 +714,6 @@ def flash_attention_backward_dkv_kernel(
     is_causal: tl.constexpr,
     Hq: tl.constexpr,
     Hk: tl.constexpr,
-    BATCH_SIZE: tl.constexpr = 1,
 ):
     key_tile_index = tl.program_id(0)
     # One program owns a key tile for one KV head; no shared output writes.
@@ -875,7 +874,6 @@ def flash_attention_backward_dq_kernel(
     is_causal: tl.constexpr,
     Hq: tl.constexpr,
     Hk: tl.constexpr,
-    BATCH_SIZE: tl.constexpr = 1,
 ):
     query_tile_index = tl.program_id(0)
     head_q_index = tl.program_id(1) % Hq

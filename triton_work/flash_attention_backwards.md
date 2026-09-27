@@ -302,7 +302,7 @@ Here `scale` is $1/\sqrt d$, and `L_tile(i)` refers to the saved log-sum-exp val
 
 This schedule reconstructs $P_i^j$ and $dS_i^j$ twice, once in each pass. The extra arithmetic avoids atomic gradient updates between programs. It is one way to schedule FlashAttention-2 backward; the mathematical gradients do not depend on this choice of schedule.
 
-# Quick Notes
+## Quick Notes
 
 For GQA, a key-value head is used for multiple query heads.
 Because of that, in the flash_attention_backward_dkv_kernel, we run the grid over the key-value heads, and then sum up the contributions from all the query heads.
@@ -316,21 +316,189 @@ While computing the $dQ$, the query index is fixed and we sweep over the key ind
 For $dKV$, we have a fixed key-value index and we sweep over the query index, so in this case we need to pass the query indexes that are too small.
 We also set the offsets of the blocks accordingly.
 
-current results
+## Implementation
 
-attention_backward_mha_causal:
-   sequence_length  Triton Flash backward  PyTorch SDPA backward
-0            128.0               0.498182               0.030754
-1            256.0               0.537601               0.036850
-2            512.0               0.499748               0.054946
-3           1024.0               0.523507               0.106402
-4           2048.0               0.518665               0.298525
-5           4096.0               1.147672               0.860826
-6           8192.0               4.230964               3.019087
+The implementation in [flash_attention.py](flash_attention.py) follows the two-pass schedule above, with a separate kernel for the row-wise correction. The entry point is `FlashAttentionFunc`, which connects the forward and backward kernels to PyTorch autograd.
 
-todos
+We use `N_QUERIES` and `N_KEYS` for the query and key sequence lengths, and `Hq` and `Hk` for their head counts. The tensor shapes are
 
-Add a fused, square-MHA backward kernel computing dQ, dK, and dV in one launch.
-Fold preprocessing of D = sum(O * dO) into that kernel.
-Use the more efficient transposed dK/dV layout and exp2 probability reconstruction.
-Retain the current generic kernels for rectangular attention and GQA/MQA.
+$$
+Q,O,dO,dQ\in\mathbb{R}^{B\times H_q\times N_q\times d},
+\qquad K,V,dK,dV\in\mathbb{R}^{B\times H_k\times N_k\times d}.
+$$
+
+The saved log-sum-exp and the correction tensor both have shape $(B,H_q,N_q)$. The code supports MHA, GQA, and MQA, with $H_q$ divisible by $H_k$. The snippets below show the main operations; pointer setup and kernel arguments are omitted where they follow the same pattern as the forward note.
+
+### Preprocessing the row-wise correction
+
+`preprocess_kernel` computes $D_i=\sum_r O_{ir}dO_{ir}$ before either gradient pass begins. Its launch grid is
+
+```python
+Bq = 32
+grid = (triton.cdiv(Nq, Bq), B * Hq)
+```
+
+Each program owns a query tile for one batch and query head:
+
+```python
+query_tile_index = tl.program_id(0)
+head_q_index = tl.program_id(1) % Hq
+batch_index = tl.program_id(1) // Hq
+```
+
+The block pointers for `O` and `dO` select `(Q_TILE_SIZE, d)` elements at query offset `query_tile_index * Q_TILE_SIZE`. The output pointer selects the corresponding `Q_TILE_SIZE` entries of `D`.
+
+```python
+Oi = tl.load(O_block_ptr, boundary_check=(0, 1), padding_option="zero")
+dOi = tl.load(dO_block_ptr, boundary_check=(0, 1), padding_option="zero")
+D = tl.sum(Oi.to(tl.float32) * dOi.to(tl.float32), axis=-1)
+tl.store(D_block_ptr, D, boundary_check=(0,))
+```
+
+Both operands are converted to FP32 before multiplication and reduction, and the correction tensor is allocated in FP32. This kernel only reads the output and its gradient, so it requires $O(BH_qN_qd)$ work and stores one scalar per query row.
+
+### Computing key and value gradients
+
+`flash_attention_backward_dkv_kernel` owns a key-value tile. The first grid dimension selects the tile, while the second combines batch and key-value head:
+
+```python
+key_tile_index = tl.program_id(0)
+head_kv_index = tl.program_id(1) % Hk
+batch_index = tl.program_id(1) // Hk
+GROUP_SIZE: tl.constexpr = Hq // Hk
+```
+
+The program loads `Kj` and `Vj` once and keeps two FP32 accumulators of shape `(K_TILE_SIZE, d)` on chip. For GQA, it must accumulate contributions from every query head sharing this key-value head:
+
+```python
+dKj = tl.zeros((K_TILE_SIZE, d), dtype=tl.float32)
+dVj = tl.zeros((K_TILE_SIZE, d), dtype=tl.float32)
+
+for group_offset in range(GROUP_SIZE):
+    head_q_index = head_kv_index * GROUP_SIZE + group_offset
+    # Initialize Q, dO, D, and L pointers for this query head.
+    # Sweep the reachable query tiles and update dKj and dVj.
+```
+
+The query-side pointers are recreated at the beginning of every head's sweep. Otherwise, after processing one head, they would still point past its final query tile. The accumulators remain live across all heads in the group; MHA is the special case `GROUP_SIZE == 1`.
+
+For each query tile, the kernel loads `Qi`, `dOi`, `Di`, and `Li`, then performs the following updates after score masking:
+
+```python
+Sij = tl.dot(Qi, Kj.T, input_precision="ieee") * scale
+Sij = tl.where(k_offsets[None, :] < N_KEYS, Sij, -float('inf'))
+# Apply the causal mask here for overlapping tiles, as described below.
+Pij = tl.exp(Sij - Li[:, None])
+dVj = dVj + tl.dot(Pij.T.to(dOi.dtype), dOi, input_precision="ieee")
+dPij = tl.dot(dOi, Vj.T, input_precision="ieee")
+dSij = Pij * (dPij - Di[:, None])
+dKj = dKj + tl.dot(dSij.T.to(Qi.dtype), Qi, input_precision="ieee")
+
+Q_block_ptr = tl.advance(Q_block_ptr, (Q_TILE_SIZE, 0))
+dO_block_ptr = tl.advance(dO_block_ptr, (Q_TILE_SIZE, 0))
+D_block_ptr = tl.advance(D_block_ptr, (Q_TILE_SIZE,))
+L_block_ptr = tl.advance(L_block_ptr, (Q_TILE_SIZE,))
+```
+
+`Li` contains the natural-log log-sum-exp saved by forward, so `tl.exp(Sij - Li[:, None])` reconstructs the normalized probabilities directly. There is no running maximum or denominator in this loop.
+
+After processing all query tiles and shared query heads, we apply the score scale to `dKj` once and store both gradients:
+
+```python
+dKj *= scale
+tl.store(dK_block_ptr, dKj.to(dK_block_ptr.type.element_ty), boundary_check=(0, 1))
+tl.store(dV_block_ptr, dVj.to(dV_block_ptr.type.element_ty), boundary_check=(0, 1))
+```
+
+The multiplication by `scale` is needed for $dK$ because $S=\text{scale}\cdot QK^T$. It is not needed for $dV$, which comes directly from $O=PV$. Each key-value gradient tile has a single writer, even for GQA, so no atomic additions are required.
+
+### Computing query gradients
+
+`flash_attention_backward_dq_kernel` instead owns a query tile and loops over key-value tiles. It maps the query head to its shared key-value head using the same mapping as forward:
+
+```python
+query_tile_index = tl.program_id(0)
+head_q_index = tl.program_id(1) % Hq
+batch_index = tl.program_id(1) // Hq
+head_kv_index = head_q_index // (Hq // Hk)
+```
+
+`Qi`, `dOi`, `Di`, and `Li` are loaded once. The inner loop streams through `Kj` and `Vj`, reconstructs the same probability and score-gradient tiles, and accumulates into `dQi`:
+
+```python
+dQi = tl.zeros((Q_TILE_SIZE, d), dtype=tl.float32)
+
+# Inside the key-value tile loop, after loading Kj and Vj:
+Sij = tl.dot(Qi, Kj.T, input_precision="ieee") * scale
+k_offsets = j * K_TILE_SIZE + tl.arange(0, K_TILE_SIZE)
+Sij = tl.where(k_offsets[None, :] < N_KEYS, Sij, -float('inf'))
+# Apply the causal mask here for overlapping tiles.
+Pij = tl.exp(Sij - Li[:, None])
+dPij = tl.dot(dOi, Vj.T, input_precision="ieee")
+dSij = Pij * (dPij - Di[:, None])
+dQi = dQi + tl.dot(dSij.to(Kj.dtype), Kj, input_precision="ieee")
+
+K_block_ptr = tl.advance(K_block_ptr, (K_TILE_SIZE, 0))
+V_block_ptr = tl.advance(V_block_ptr, (K_TILE_SIZE, 0))
+
+# After the complete loop:
+dQi *= scale
+tl.store(dQ_block_ptr, dQi.to(dQ_block_ptr.type.element_ty), boundary_check=(0, 1))
+```
+
+This pass does not sum across query heads: each query head has its own $dQ$. Recomputing `Pij` and `dSij` lets the program finish its entire gradient tile independently.
+
+### Causal loop bounds and stages
+
+The causal condition is `query_index >= key_index`. This implementation uses that index origin for rectangular inputs too; it does not introduce a cached-decoding position offset. The tile indices in the following code are zero-based.
+
+For $dQ$, the query tile is fixed. As in forward, we stop after the last reachable key tile and divide the remaining tiles into fully visible and overlapping regions:
+
+```python
+Tk = tl.minimum(
+    tl.cdiv(N_KEYS, K_TILE_SIZE),
+    tl.cdiv((query_tile_index + 1) * Q_TILE_SIZE, K_TILE_SIZE),
+)
+split = tl.minimum(query_tile_index * Q_TILE_SIZE // K_TILE_SIZE, Tk)
+```
+
+Stage 0 visits key tiles `[0, split)` without a causal mask. Stage 1 visits `[split, Tk)` with an elementwise mask. Future tiles are skipped entirely.
+
+For $dK,dV$, the key tile is fixed and the sweep runs over queries. We skip query tiles lying entirely before the first key in the tile:
+
+```python
+Tq = tl.cdiv(N_QUERIES, Q_TILE_SIZE)
+q_tile_start = tl.minimum(
+    Tq,
+    (key_tile_index * K_TILE_SIZE) // Q_TILE_SIZE,
+)
+split = tl.minimum(
+    tl.cdiv((key_tile_index + 1) * K_TILE_SIZE, Q_TILE_SIZE), Tq,
+)
+```
+
+Here stage 0 visits overlapping query tiles `[q_tile_start, split)` with a mask. Stage 1 visits later query tiles `[split, Tq)` without one. All four query-side block pointers start at `q_tile_start * Q_TILE_SIZE` and advance continuously across both stages. If `q_tile_start == Tq`, both ranges are empty and the program stores zero gradients. A key tile beyond the last valid query can also overlap a partially padded query tile; masking and zero-padded loads still make its gradients zero.
+
+In both passes, overlapping tiles apply
+
+```python
+q_offsets = i * Q_TILE_SIZE + tl.arange(0, Q_TILE_SIZE)
+mask = q_offsets[:, None] >= k_offsets[None, :]
+Sij = tl.where(mask, Sij, -float('inf'))
+```
+
+where `i` is the current query tile, or `query_tile_index` in the $dQ$ kernel. Setting scores to $-\infty$ makes both `Pij` and `dSij` zero at masked positions. With unequal tile sizes, the overlapping region can contain more than one tile; the floor and ceiling bounds preserve all contributions.
+
+## Benchmark results
+
+The following figure compares the Triton backward pass with PyTorch SDPA backward for causal MHA in FP16:
+
+![Causal FlashAttention backward latency compared with PyTorch SDPA in FP16](figures/flash_attention_backwards_results.png)
+
+This benchmark uses batch size $B=2$, $H_q=H_k=4$, head dimension $d=64$, and sequence lengths from 128 to 8192. The vertical axis is backward latency in milliseconds, so lower bars are better.
+
+Both providers are timed through `torch.autograd.grad` with retained forward graphs. Forward runs outside the timed region; the Triton timing includes gradient allocation and preprocessing. Compilation and autotuning are warmed up before measurement, and all three gradients are compared with PyTorch using `atol=rtol=2e-2`. PyTorch uses its default SDPA backend selection.
+
+The plotted latencies are close at sequence lengths 256 and 512, where Triton is slightly faster, and at 1024, where PyTorch is slightly faster. At 4096, Triton takes about 1.36 ms compared with 0.97 ms for PyTorch; at 8192, the comparison is 4.73 ms versus 3.43 ms. That is roughly 1.4 times the PyTorch latency at the two largest sizes. At 128, the displayed values are 0.08 ms and 0.03 ms, so there is also a gap at the smallest size.
+
+The implementation avoids quadratic intermediate storage and atomic gradient updates, but these results show that those properties alone do not match PyTorch's backward performance at every size. The most significant contribution to the gap is the recomputation of the probabilities and score gradients in the backward passes for query and key-value tiles.
